@@ -130,6 +130,15 @@ def load_and_clean(path: str = DATA_PATH) -> pd.DataFrame:
     for cop_col in ["COP_Delta", "COP_Instantaneous"]:
         df.loc[(df[cop_col] < 0) | (df[cop_col] > 10), cop_col] = np.nan
 
+    # --- Whole-system power in kW (energy per 2-min interval → kW) ---
+    # Delta is in kWh per 2-min interval; divide by interval hours to get kW
+    INTERVAL_HOURS = 2 / 60
+    df["Whole_System_Power_kW"] = df["Delta_Whole_System_Energy_Consumed"] / INTERVAL_HOURS
+    # Cap implausible spikes (meter resets produce anomalous large deltas)
+    # Largest HP in dataset is 16 kW; whole system (HP + immersion + circ pump)
+    # should not exceed ~30 kW for any domestic property
+    df.loc[df["Whole_System_Power_kW"] > 30, "Whole_System_Power_kW"] = np.nan
+
     # Convenience time columns
     df["Date"] = df["Timestamp"].dt.date
     df["Hour"] = df["Timestamp"].dt.hour
@@ -190,6 +199,95 @@ def aggregate_daily(df: pd.DataFrame) -> pd.DataFrame:
     )
     daily["Date"] = daily["Timestamp"].dt.date
     return daily
+
+
+def aggregate_fine(df: pd.DataFrame, freq: str = "15min") -> pd.DataFrame:
+    """
+    Aggregate at sub-hourly resolution (default 15-min) for peak demand analysis.
+    Sums energy deltas, averages temperatures and COP, and carries peak power.
+
+    Parameters
+    ----------
+    freq : pandas offset alias — e.g. '2min' (raw), '15min', '30min', '1h'
+    """
+    meta_cols = ["House_Form", "House_Age", "HP_Brand", "HP_Size_kW"]
+    return (
+        df.groupby(["Property_ID"] + meta_cols + [pd.Grouper(key="Timestamp", freq=freq)])
+        .agg(
+            Delta_Whole_System_Energy_Consumed=("Delta_Whole_System_Energy_Consumed", "sum"),
+            Delta_Heat_Pump_Energy_Consumed=("Delta_Heat_Pump_Energy_Consumed", "sum"),
+            Delta_Heat_Pump_Energy_Output=("Delta_Heat_Pump_Energy_Output", "sum"),
+            Peak_System_Power_kW=("Whole_System_Power_kW", "max"),
+            Mean_System_Power_kW=("Whole_System_Power_kW", "mean"),
+            COP_Delta=("COP_Delta", "mean"),
+            External_Air_Temperature=("External_Air_Temperature", "mean"),
+            Internal_Air_Temperature=("Internal_Air_Temperature", "mean"),
+            Heat_Pump_Heating_Flow_Temperature=("Heat_Pump_Heating_Flow_Temperature", "mean"),
+        )
+        .reset_index()
+    )
+
+
+def daily_peak_demand(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Per-property, per-day peak demand statistics.
+    Shows how maximum demand varies across the monitoring period.
+
+    Columns
+    -------
+    Date                  : calendar date
+    Daily_Peak_kW         : highest 2-min power reading that day
+    Daily_Peak_Time       : timestamp when peak occurred
+    Daily_P95_kW          : 95th-percentile power that day
+    Daily_Mean_Active_kW  : mean power when system was drawing > 0
+    Daily_Energy_kWh      : total whole-system energy consumed that day
+    Active_Hours          : hours the system was active that day
+    """
+    meta_cols = ["House_Form", "House_Age", "HP_Brand", "HP_Size_kW"]
+
+    # Daily peak timestamp
+    active = df[df["Whole_System_Power_kW"] > 0].copy()
+    active["Date"] = active["Timestamp"].dt.date
+
+    daily_peak_idx = active.groupby(["Property_ID", "Date"])["Whole_System_Power_kW"].idxmax()
+    peak_times = active.loc[daily_peak_idx, ["Property_ID", "Date", "Timestamp", "Whole_System_Power_kW"]].rename(
+        columns={"Timestamp": "Daily_Peak_Time", "Whole_System_Power_kW": "Daily_Peak_kW"}
+    )
+
+    daily_stats = (
+        active.groupby(["Property_ID"] + meta_cols + ["Date"])
+        .agg(
+            Daily_P95_kW=("Whole_System_Power_kW", lambda x: x.quantile(0.95)),
+            Daily_Mean_Active_kW=("Whole_System_Power_kW", "mean"),
+            Active_Intervals=("Whole_System_Power_kW", "count"),
+            Daily_Energy_kWh=("Delta_Whole_System_Energy_Consumed", "sum"),
+        )
+        .reset_index()
+    )
+    daily_stats["Active_Hours"] = daily_stats["Active_Intervals"] * 2 / 60
+
+    return daily_stats.merge(peak_times, on=["Property_ID", "Date"])
+
+
+def hourly_demand_profile(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Hour-of-day demand profile across the full period.
+    Shows when during the day peak demand typically occurs.
+
+    Returns fleet-level stats per hour: mean, max, P95 power across all
+    properties and all days.
+    """
+    active = df[df["Whole_System_Power_kW"] > 0].copy()
+    return (
+        active.groupby(["Property_ID", "Hour"])
+        .agg(
+            Mean_kW=("Whole_System_Power_kW", "mean"),
+            Max_kW=("Whole_System_Power_kW", "max"),
+            P95_kW=("Whole_System_Power_kW", lambda x: x.quantile(0.95)),
+        )
+        .reset_index()
+    )
+
 
 
 def property_metadata(df: pd.DataFrame) -> pd.DataFrame:
